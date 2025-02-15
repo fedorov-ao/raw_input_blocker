@@ -74,6 +74,9 @@ private:
 
 UINT RawInputFilter::GetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader)
 {
+  /* TODO On wow64 pData must be aligned by 8 bytes: https://stackoverflow.com/a/24499844 .
+     The calling application might not do this.
+     Use own aligned buffer, make GetRawInputData() copy RAWINPUT to it, test, copy from buffer to pData if passed? */ 
   auto r = APIUser32::GetRawInputData(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
   if (r != 0)
   {
@@ -150,6 +153,84 @@ RawInputFilter::RawInputFilter(std::string const & dllPath, std::shared_ptr<RawI
 {}
 
 
+/* TODO Fix GetRawInputData() and GetRawInputBuffer() to function correctly when run under wow64.
+   
+   From docs on GetRawInputBuffer() (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer):
+   """
+   WOW64: To get the correct size of the raw input buffer, do not use *pcbSize, use *pcbSize * 8 instead.
+   To ensure GetRawInputBuffer behaves properly on WOW64, you must align the RAWINPUT structure by 8 bytes.
+   The following code shows how to align RAWINPUT for WOW64.
+   C#:
+   [StructLayout(LayoutKind.Explicit)]
+   internal struct RAWINPUT
+   {
+     [FieldOffset(0)]
+     public RAWINPUTHEADER header;
+
+     [FieldOffset(16+8)]
+     public RAWMOUSE mouse;
+
+     [FieldOffset(16+8)]
+     public RAWKEYBOARD keyboard;
+
+     [FieldOffset(16+8)]
+     public RAWHID hid;
+   }
+   """
+   Since mouse, keyboard and hid members are in union, they have the same offset.
+   So, if app is run under wow64,  there is 8 byte padding after header member.
+
+   According to this Pascal code (https://github.com/TheLazyTomcat/bnd.WinRawInput/blob/master/WinRawInput.pas),
+   on wow64 RAWINPUT looks like this:
+   struct RAWINPUT
+   {
+     RAWINPUTHEADER header;
+     uint64_t padding;
+     union {
+       RAWMOUSE    mouse;
+       RAWKEYBOARD keyboard;
+       RAWHID      hid;
+     };
+   };
+   Corresponds with MSDN.
+   Let's call this custom data type PADDED_RAWINPUT.
+
+   But in Wine sources (https://gitlab.winehq.org/wine/wine/-/blob/87e5bdaa4a0442c0bf2829a86d86b548d912a3ef/dlls/user32/tests/input.c):
+   typedef struct
+   {
+     DWORD dwType;
+     DWORD dwSize;
+     ULONGLONG hDevice;
+     ULONGLONG wParam;
+   } RAWINPUTHEADER64;
+
+   typedef struct
+   {
+     RAWINPUTHEADER64 header;
+     union {
+       RAWMOUSE    mouse;
+       RAWKEYBOARD keyboard;
+       RAWHID      hid;
+     } data;
+   } RAWINPUT64;
+
+   Wine implementation might be incorrect?
+
+   Is it allowed to use std::memmove() to shift part of array?
+
+   What about GetRawInputData() under wow64? Does it write padded RAWINPUT into pData?
+   There is not such remark on MSDN: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata .
+
+   Implement is_wow64().
+
+   RawInputTest should know only about regular RAWINPUT objects (either for 32 bits and 64 bits).
+   So PADDED_RAWINPUT object must be converted to regular 32-bit RAWINPUT object that is to be tested by RawInputTest inplementation.
+   If test is passed, PADDED_RAWINPUT object must be copied to application buffer designated by pData in GetRawInputData(), or to
+   filtered_ buffer in fill_filtered_().
+   Need to add compatibility option named like "passConverted"; if enabled, converted RAWINPUT objects will be copied to buffers instead.
+   This should help in case when client app uses GetRawInputBuffer() but does not know about wow64 peculiarities.
+*/
+
 UINT RawInputFilter::fill_filtered_(UINT cbSizeHeader)
 {
   static const UINT er = static_cast<UINT const>(-1);
@@ -164,6 +245,9 @@ UINT RawInputFilter::fill_filtered_(UINT cbSizeHeader)
      is supplied in first argument, GetRawInputBuffer() returns (UINT)-1 and sets last error to
      ERROR_INSUFFICIENT_BUFFER. So the following loop tries to guess needed buffer size by doubling it
      on failure. */
+  /* TODO On wow64 cbSize must be multiplied by 8: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer */
+  /* TODO buffer_.data() must be aligned by 8 bytes to ensure compatibility with wow64.
+     Allocate 8 bytes more, and use std::align() to get aligned ptr into data(), pass that ptr to GetRawInputBuffer(). */
   for (int i = 0; i < 3; ++i)
   {
     buffer_.resize(cbSize);
