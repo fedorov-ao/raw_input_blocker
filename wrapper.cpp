@@ -42,13 +42,46 @@
 #include "vkeys.hpp"
 #include "mingw.thread.h"
 #include "mingw.mutex.h"
+#include <wow64apiset.h> //IsWoW64Process
+
+
+/* GetRawInputBuffer() returns a buffer of these if 32-bit application is run under Win64 using WoW64. */
+struct PADDED_RAWINPUT
+{
+ RAWINPUTHEADER header;
+ uint64_t padding;
+ union {
+   RAWMOUSE    mouse;
+   RAWKEYBOARD keyboard;
+   RAWHID      hid;
+ };
+};
+
+typedef PADDED_RAWINPUT * PPADDED_RAWINPUT;
+
+
+/* Supposed to be called only once, on init stage. */
+bool is_wow64()
+{
+  typedef BOOL (WINAPI * IsWow64Process_t)(HANDLE, PBOOL);
+  auto IsWow64Process = reinterpret_cast<IsWow64Process_t>(GetProcAddress(GetModuleHandle("kernel32"), "IsWow64Process"));
+  BOOL r = FALSE;
+  if (IsWow64Process)
+  {
+    if (!IsWow64Process(GetCurrentProcess(), &r))
+      throw std::runtime_error("Failed to query wow64 status.");
+  }
+  return r;
+}
+
 
 /* raw input filter */
 class RawInputTest
 {
 public:
   virtual bool test(PRAWINPUT) =0;
-  virtual ~RawInputTest() {}
+  virtual bool test(PPADDED_RAWINPUT) =0;
+  virtual ~RawInputTest() =default;
 };
 
 
@@ -69,6 +102,7 @@ private:
   typedef std::vector<uint8_t> buffer_t;
   buffer_t buffer_, filtered_;
   buffer_t::value_type * pCurrentFiltered_, * pEndFiltered_;
+  bool isWOW64_;
 };
 
 
@@ -106,6 +140,8 @@ UINT RawInputFilter::GetRawInputBuffer (PRAWINPUT pData, PUINT pcbSize, UINT cbS
   if (pData == NULL)
   {
     *pcbSize = pEndFiltered_ - pCurrentFiltered_;
+    //TODO WoW64: divide pcbSize by 8?
+    //if (isWOW64_) *pcbSize /= 8;
     return 0;
   }
 
@@ -124,7 +160,7 @@ UINT RawInputFilter::GetRawInputBuffer (PRAWINPUT pData, PUINT pcbSize, UINT cbS
       if (nMessages == 0)
       {
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        nMessages = static_cast<UINT>(-1);
+        nMessages = er;
       }
       break;
     }
@@ -149,7 +185,7 @@ void RawInputFilter::set_test(std::shared_ptr<RawInputTest> const & spRawInputTe
 
 RawInputFilter::RawInputFilter(std::string const & dllPath, std::shared_ptr<RawInputTest> const & spRawInputTest)
   : APIUser32(dllPath), spRawInputTest_(spRawInputTest),
-    buffer_(), filtered_(), pCurrentFiltered_(nullptr), pEndFiltered_(nullptr)
+    buffer_(), filtered_(), pCurrentFiltered_(nullptr), pEndFiltered_(nullptr), isWOW64_(is_wow64())
 {}
 
 
@@ -223,11 +259,12 @@ RawInputFilter::RawInputFilter(std::string const & dllPath, std::shared_ptr<RawI
 
    Implement is_wow64().
 
-   RawInputTest should know only about regular RAWINPUT objects (either for 32 bits and 64 bits).
-   So PADDED_RAWINPUT object must be converted to regular 32-bit RAWINPUT object that is to be tested by RawInputTest inplementation.
-   If test is passed, PADDED_RAWINPUT object must be copied to application buffer designated by pData in GetRawInputData(), or to
-   filtered_ buffer in fill_filtered_().
-   Need to add compatibility option named like "passConverted"; if enabled, converted RAWINPUT objects will be copied to buffers instead.
+   RawInputTest implementation may need to modify RAWINPUT or PADDED_RAWINPUT struct in test().
+   So there should be 2 virtual test() funcs: virtual bool test(RAWINPUT*) and virtual bool test(PADDED_RAWINPUT*);
+   Both of those funcs are supposed to be overriden in implementation (i.e. DeviceHandleRawInputTest)
+   If only one of those funcs is overriden, Derived impl needs to specify `using RawInputTest::test` to avoid hiding
+   Need to add compatibility option named like "passConverted";
+   if enabled, PADDED_RAWINPUT objects converted to RAWINPUT will be copied to buffers instead.
    This should help in case when client app uses GetRawInputBuffer() but does not know about wow64 peculiarities.
 */
 
@@ -240,27 +277,46 @@ UINT RawInputFilter::fill_filtered_(UINT cbSizeHeader)
   if (r == er && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
     return er;
   logging::log("wrapper", logging::LogLevel::debug, "requested buffer size: ", cbSize);
+  /* On wow64 cbSize must be multiplied by 8:
+     https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer */
+  if (isWOW64_) cbSize *= 8;
   /* When running under Wine 8.0, GetRawInputBuffer() writes incorrect requested buffer size in cbSize
      if first argument is NULL. When actually trying to read data in user-supplied buffer (ptr to which
      is supplied in first argument, GetRawInputBuffer() returns (UINT)-1 and sets last error to
-     ERROR_INSUFFICIENT_BUFFER. So the following loop tries to guess needed buffer size by doubling it
+     ERROR_INSUFFICIENT_BUFFER. So the following loop tries to guess needed buffer size by incrementing it
      on failure. */
-  /* TODO On wow64 cbSize must be multiplied by 8: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer */
-  /* TODO buffer_.data() must be aligned by 8 bytes to ensure compatibility with wow64.
-     Allocate 8 bytes more, and use std::align() to get aligned ptr into data(), pass that ptr to GetRawInputBuffer(). */
-  for (int i = 0; i < 3; ++i)
+  typedef buffer_t::value_type buffer_value_type;
+  buffer_value_type * ptr = nullptr;
+  std::size_t const cbIncrement = 96;
+  int const numSteps = 10;
+  for (int i = 0; i < numSteps; ++i)
   {
-    buffer_.resize(cbSize);
-    r = APIUser32::GetRawInputBuffer(reinterpret_cast<PRAWINPUT>(buffer_.data()), &cbSize, cbSizeHeader);
+    /* buffer_.data() must be aligned by 8 bytes to ensure compatibility with wow64.
+       Allocate 8 bytes more, and use std::align() to get aligned ptr into data(),
+       pass that ptr to GetRawInputBuffer(). */
+    std::size_t const cbExtra = isWOW64_ ? 8 : 0;
+    std::size_t cbFullSize = cbSize + cbExtra;
+    buffer_.resize(cbFullSize);
+    ptr = buffer_.data();
+    if (isWOW64_)
+    {
+      /* std::align() needs void*& as third parameter to write into it, so need to use temp lvalue for it 
+      if non-void ptr is used, it will be implicitly converted to void* rvalue, which cannot be written into,
+      and compilation will fail */
+      auto const alignment = 8;
+      auto temp = static_cast<void *>(ptr);
+      temp = std::align(alignment, cbSize, temp, cbFullSize);
+      ptr = static_cast<buffer_value_type *>(temp);
+    }
+    r = APIUser32::GetRawInputBuffer(reinterpret_cast<PRAWINPUT>(ptr), &cbSize, cbSizeHeader);
     if (r != er)
       break;
     if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
-      cbSize *= 2;
+      cbSize += cbIncrement;
     else
       return er;
   }
-  uint8_t * ptr = buffer_.data();
-  uint8_t const * end = ptr + cbSize;
+  buffer_value_type const * end = ptr + cbSize;
   logging::log("wrapper", logging::LogLevel::debug, "buffer size: ", buffer_.size(), "; r: ", r, "; cbSize: ", cbSize);
   filtered_.clear();
   for (UINT i = 0; i < r; ++i)
@@ -303,6 +359,7 @@ public:
   typedef std::function<bool(bool,bool)> combine_t;
 
   virtual bool test(PRAWINPUT pRawInput);
+  virtual bool test(PPADDED_RAWINPUT pRawInput);
 
   void add(std::shared_ptr<RawInputTest> const & spChild);
 
@@ -316,6 +373,15 @@ private:
 
 
 bool CompositeRawInputTest::test(PRAWINPUT pRawInput)
+{
+  auto r = initial_;
+  for (auto & spChild : children_)
+    r = combine_(r, spChild->test(pRawInput));
+  return r;
+}
+
+
+bool CompositeRawInputTest::test(PPADDED_RAWINPUT pRawInput)
 {
   auto r = initial_;
   for (auto & spChild : children_)
@@ -339,6 +405,7 @@ class DeviceHandleRawInputTest : public RawInputTest
 {
 public:
   virtual bool test(PRAWINPUT pRawInput);
+  virtual bool test(PPADDED_RAWINPUT pRawInput);
 
   void set_state(bool state);
   bool get_state() const;
@@ -362,11 +429,17 @@ bool DeviceHandleRawInputTest::test(PRAWINPUT pRawInput)
 {
   lock_t l (mutex_);
 
-  if (pRawInput->header.hDevice == handle_ && state_ == false)
-    return false;
-  else
-    return true;
+  return !(pRawInput->header.hDevice == handle_ && state_ == false);
 }
+
+
+bool DeviceHandleRawInputTest::test(PPADDED_RAWINPUT pRawInput)
+{
+  lock_t l (mutex_);
+
+  return !(pRawInput->header.hDevice == handle_ && state_ == false);
+}
+
 
 void DeviceHandleRawInputTest::set_state(bool state)
 {
